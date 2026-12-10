@@ -854,11 +854,239 @@ class Regenstreifen:
         return ebene
 
 
+class Fensterregen:
+    """Regentropfen auf einer Fensterscheibe.
+
+    Der Hintergrund erscheint unscharf – man schaut auf die Scheibe. Jeder Tropfen wirkt
+    wie eine kleine Linse und zeigt den Hintergrund scharf, verkleinert und auf dem Kopf.
+    Kleine Perlen haften still, neue Tropfen treffen auf, größere Tropfen laufen ruckartig
+    nach unten und hinterlassen eine Spur. Alles wiederholt sich nahtlos nach L Bildern.
+    """
+
+    LINSE = 2.5          # wie stark ein Tropfen das Bild verkleinert (umgedreht)
+
+    def __init__(self, W, H, L, rng, staerke=1.0):
+        self.W, self.H, self.L = W, H, L
+        sk = min(W, H) / 1080.0
+        fl = W * H / (1920 * 1080)
+        self.vorlagen = {}
+        self._schwarz = self._weiss = None
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        self.gx, self.gy = xx, yy
+        # 1) Ruhende Perlen – einmal vorberechnet (Ebenen: Deckung, Versatz x/y, Schattierung, Glanz)
+        self.ruhe = [np.zeros((H, W), np.float32) for _ in range(5)]
+        for _ in range(int(900 * staerke * fl)):
+            self._stempel(self.ruhe, rng.uniform(0, W), rng.uniform(0, H), rng.uniform(1.0, 3.2) * sk,
+                          rng.uniform(0.8, 1.0))
+        for _ in range(int(170 * staerke * fl)):
+            self._stempel(self.ruhe, rng.uniform(0, W), rng.uniform(0, H), rng.uniform(3.2, 8.5) * sk,
+                          rng.uniform(0.8, 1.0))
+        for _ in range(int(40 * staerke * fl)):          # einige dicke Tropfen, leicht länglich
+            self._stempel(self.ruhe, rng.uniform(0, W), rng.uniform(0, H), rng.uniform(8.5, 16.0) * sk,
+                          rng.uniform(0.75, 0.95))
+        # 2) Neu auftreffende Tropfen: erscheinen, bleiben eine Weile, verschwinden
+        n = int(110 * staerke * fl)
+        self.neu = np.stack([rng.uniform(0, W, n), rng.uniform(0, H, n), rng.uniform(2.0, 7.0, n) * sk,
+                             rng.uniform(0.8, 1.0, n), rng.random(n), rng.uniform(0.15, 0.5, n)], 1)
+        # 3) Laufende Tropfen mit Spur
+        self.rand = 30 * sk
+        self.weg = H + 2 * self.rand
+        self.laeufer = []
+        pp = np.linspace(0.0, 1.0, 4001)
+        for _ in range(max(2, int(round(rng.uniform(5, 9) * staerke * fl)))):
+            lf = dict(x0=rng.uniform(0.03, 0.97) * W, y0=rng.uniform(0, self.weg), r=rng.uniform(10, 18) * sk,
+                      zyk=int(rng.integers(1, 3)), a=rng.uniform(0.6, 0.95), j=int(rng.integers(1, 4)),
+                      phi=rng.uniform(0, TAU), wa=rng.uniform(1, 4) * sk, wq=int(rng.integers(2, 6)),
+                      wphi=rng.uniform(0, TAU), spur=rng.uniform(0.12, 0.2))
+            prog = self._fortschritt(lf, pp)
+            spur_tropfen = []
+            for c in range(lf["zyk"]):
+                for f in rng.random(int(rng.integers(8, 15))):
+                    p_vorbei = float(np.interp((c + f) / lf["zyk"], prog, pp))
+                    x, y = self._position(lf, p_vorbei)
+                    spur_tropfen.append((x, y, rng.uniform(1.5, 3.5) * sk, p_vorbei, rng.uniform(0.15, 0.4)))
+            lf["spur_tropfen"] = spur_tropfen
+            self.laeufer.append(lf)
+
+    @staticmethod
+    def _fortschritt(lf, p):
+        """Ruckartiges Laufen: mal schnell, mal fast stehend (nimmt nie ab, endet bei 1)."""
+        k = TAU * lf["j"]
+        return p + lf["a"] * (np.sin(k * p + lf["phi"]) - math.sin(lf["phi"])) / k
+
+    def _position(self, lf, p, roh=False):
+        y_roh = lf["y0"] + lf["zyk"] * self.weg * self._fortschritt(lf, p)
+        x = lf["x0"] + lf["wa"] * np.sin(TAU * lf["wq"] * p + lf["wphi"])
+        if roh:
+            return x, y_roh
+        return x, y_roh % self.weg - self.rand
+
+    def _vorlage(self, r, asp):
+        """Bausteine eines Tropfens (werden je Größe nur einmal berechnet)."""
+        key = (round(r * 2) / 2, round(asp * 10) / 10)
+        v = self.vorlagen.get(key)
+        if v is None:
+            ry = max(0.5, key[0])
+            rx = max(0.5, ry * key[1])
+            hw, hh = int(math.ceil(rx)) + 2, int(math.ceil(ry)) + 2
+            yy, xx = np.mgrid[-hh:hh + 1, -hw:hw + 1].astype(np.float32)
+            u, w = xx / rx, yy / ry
+            d = np.sqrt(u * u + w * w)
+            a = np.clip((1.0 - d) * min(rx, ry) + 0.5, 0.0, 1.0)
+            hoehe = np.sqrt(np.clip(1.0 - d * d, 0.0, 1.0))
+            innen = a > 0
+            ox = -(1.0 + self.LINSE) * xx * innen
+            oy = -(1.0 + self.LINSE) * yy * innen
+            s = (0.92 + 0.18 * hoehe) * (1.0 - 0.6 * np.clip(d, 0, 1) ** 4)
+            glanz = (70 * np.exp(-((u + 0.35) ** 2 + (w + 0.42) ** 2) / (2 * 0.13 ** 2))
+                     + 22 * np.exp(-(u ** 2 + (w - 0.72) ** 2) / (2 * 0.16 ** 2))) * min(1.0, ry / 4.0)
+            v = (a, ox.astype(np.float32), oy.astype(np.float32), s.astype(np.float32), glanz.astype(np.float32))
+            self.vorlagen[key] = v
+        return v
+
+    def _stempel(self, ebenen, x, y, r, asp, f=1.0):
+        a, ox, oy, s, gl = self._vorlage(r, asp)
+        h, w = a.shape
+        x0, y0 = int(round(x)) - w // 2, int(round(y)) - h // 2
+        x1, y1 = x0 + w, y0 + h
+        if x1 <= 0 or y1 <= 0 or x0 >= self.W or y0 >= self.H:
+            return
+        ziel = (slice(max(0, y0), min(self.H, y1)), slice(max(0, x0), min(self.W, x1)))
+        quelle = (slice(max(0, -y0), h - max(0, y1 - self.H)), slice(max(0, -x0), w - max(0, x1 - self.W)))
+        an = a[quelle] * f
+        A = ebenen[0][ziel]
+        m = an > A
+        if not m.any():
+            return
+        A[m] = an[m]
+        for e, q in ((1, ox), (2, oy), (3, s), (4, gl)):
+            ebenen[e][ziel][m] = q[quelle][m]
+
+    def _unscharf(self, bild):
+        klein = cv2.resize(bild, (max(8, self.W // 4), max(8, self.H // 4)), interpolation=cv2.INTER_AREA)
+        klein = cv2.GaussianBlur(klein, (0, 0), 1.7)
+        gross = cv2.resize(klein, (self.W, self.H), interpolation=cv2.INTER_LINEAR)
+        return cv2.convertScaleAbs(gross, alpha=0.9, beta=14.0)     # leicht beschlagene Scheibe
+
+    def anwenden(self, bild, i):
+        p = (i % self.L) / self.L
+        klar = np.zeros((self.H, self.W), np.float32)    # vom Tropfen freigewischte Spur
+        koepfe = []
+        for lf in self.laeufer:
+            d = np.linspace(0.0, lf["spur"], 24)
+            xs, ys = self._position(lf, p - d, roh=True)
+            yw = ys % self.weg - self.rand
+            dicke = max(1, int(1.3 * lf["r"]))
+            for k in range(len(d) - 1, 0, -1):          # von alt nach neu
+                if abs(yw[k] - yw[k - 1]) > self.weg / 2:
+                    continue                             # Sprung beim Neubeginn oben
+                wert = 0.9 * (1.0 - d[k] / lf["spur"])
+                cv2.line(klar, (int(xs[k]), int(yw[k])), (int(xs[k - 1]), int(yw[k - 1])), float(wert), dicke)
+            koepfe.append((float(xs[0]), float(yw[0]), lf["r"]))
+        frei = 1.0 - klar
+        ebenen = [self.ruhe[0] * frei, self.ruhe[1].copy(), self.ruhe[2].copy(), self.ruhe[3].copy(),
+                  self.ruhe[4] * frei]
+        alter = (p - self.neu[:, 4]) % 1.0
+        for (x, y, r, asp, _, dauer), al in zip(self.neu, alter):
+            if al < dauer:
+                wachsen = min(1.0, al * self.L / 3.0)
+                self._stempel(ebenen, x, y, r * (0.6 + 0.4 * wachsen), asp, wachsen * min(1.0, (dauer - al) / 0.05))
+        for lf in self.laeufer:
+            for x, y, r, p_vorbei, dauer in lf["spur_tropfen"]:
+                al = (p - p_vorbei) % 1.0
+                if al < dauer:
+                    self._stempel(ebenen, x, y, r, 0.9, min(1.0, (dauer - al) / 0.05))
+        for x, y, r in koepfe:                           # Tropfen in Tropfenform: unten breit
+            self._stempel(ebenen, x, y - 0.9 * r, 0.55 * r, 0.8)
+            self._stempel(ebenen, x, y, r, 0.78)
+        # Zusammensetzen (blendLinear mischt zwei Bilder Pixel für Pixel – schnell)
+        if self._schwarz is None:
+            self._schwarz = np.zeros_like(bild)
+            self._weiss = np.full_like(bild, 255)
+        hinten = self._unscharf(bild)
+        if klar.max() > 0:                               # in der Spur ist die Scheibe etwas klarer
+            klar = cv2.GaussianBlur(klar, (0, 0), 2.5) * 0.22
+            hinten = cv2.blendLinear(bild, hinten, klar, 1.0 - klar)
+        linse = cv2.remap(bild, self.gx + ebenen[1], self.gy + ebenen[2], cv2.INTER_LINEAR,
+                          borderMode=cv2.BORDER_REFLECT)
+        linse = cv2.blendLinear(linse, self._schwarz, ebenen[3], 1.0 - ebenen[3])     # Schattierung
+        glanz = np.minimum(ebenen[4] * (1.0 / 255.0), 1.0)
+        linse = cv2.blendLinear(self._weiss, linse, glanz, 1.0 - glanz)              # Lichtreflex
+        return cv2.blendLinear(linse, hinten, ebenen[0], 1.0 - ebenen[0])
+
+
+class Schneefall:
+    """Fallender Schnee in drei Tiefen: winzige ferne, mittlere und große unscharfe nahe Flocken."""
+
+    def __init__(self, W, H, L, rng, staerke=1.0):
+        self.W, self.H, self.L = W, H, L
+        sk = min(W, H) / 1080.0
+        fl = W * H / (1920 * 1080)
+        self.wind = rng.uniform(-0.3, 0.3)
+        self.schichten = []
+        for anz, rmin, rmax, zmin, zmax, amin, amax, weich in (
+                (650, 1.2, 2.2, 1, 1, 0.4, 0.7, False),
+                (230, 2.2, 4.0, 1, 2, 0.6, 0.9, False),
+                (32, 8.0, 18.0, 2, 3, 0.3, 0.55, True)):
+            n = int(anz * staerke * fl)
+            rand = rmax * sk + 10
+            weg = H + 2 * rand
+            seite = abs(self.wind) * weg
+            self.schichten.append(dict(
+                x0=rng.uniform(-seite, W + seite, n), y0=rng.uniform(0, weg, n),
+                r=rng.uniform(rmin, rmax, n) * sk, a=rng.uniform(amin, amax, n),
+                zyk=rng.integers(zmin, zmax + 1, n), sa=rng.uniform(4, 25, n) * sk,
+                sq=rng.integers(1, 4, n), sphi=rng.uniform(0, TAU, n), rand=rand, weg=weg, weich=weich))
+        self.farbe = np.array([244, 248, 255], np.float32)
+        self.sk = sk
+
+    def anwenden(self, bild, i):
+        p = (i % self.L) / self.L
+        alpha = np.zeros((self.H, self.W), np.float32)
+        klein = None
+        for s in self.schichten:
+            y = (s["y0"] + s["zyk"] * s["weg"] * p) % s["weg"] - s["rand"]
+            x = s["x0"] + self.wind * y + s["sa"] * np.sin(TAU * s["sq"] * p + s["sphi"])
+            if s["weich"]:   # nahe Flocken: unscharf (auf kleinem Bild zeichnen und weichzeichnen)
+                if klein is None:
+                    klein = np.zeros((max(8, self.H // 4), max(8, self.W // 4)), np.float32)
+                for xi, yi, ri, ai in zip(x / 4, y / 4, s["r"] / 4, s["a"]):
+                    cv2.circle(klein, (int(xi * 16), int(yi * 16)), max(8, int(ri * 16)), float(ai), -1, cv2.LINE_AA, 4)
+            else:
+                for xi, yi, ri, ai in zip(x, y, s["r"], s["a"]):
+                    cv2.circle(alpha, (int(xi * 16), int(yi * 16)), max(8, int(ri * 16)), float(ai), -1, cv2.LINE_AA, 4)
+        alpha = cv2.GaussianBlur(alpha, (0, 0), 0.7 * self.sk)
+        if klein is not None:
+            klein = cv2.GaussianBlur(klein, (0, 0), 1.5 * self.sk)
+            alpha += cv2.resize(klein, (self.W, self.H), interpolation=cv2.INTER_LINEAR)
+        np.clip(alpha, 0, 1, out=alpha)
+        out = bild.astype(np.float32)
+        out += (self.farbe - out) * alpha[..., None]
+        return np.clip(out, 0, 255).astype(np.uint8)
+
+
+class RegenEffekt:
+    """Fallende Regenstriche über dem Bild."""
+
+    def __init__(self, W, H, L, rng, staerke=1.0):
+        self.streifen = Regenstreifen(W, H, L, rng, rng.uniform(0.4, 0.7) * staerke, rng.uniform(-0.1, 0.1),
+                                      hex_farbe("#d0dae6"), 0.7)
+
+    def anwenden(self, bild, i):
+        return cv2.add(bild, self.streifen.zeichne(i))
+
+
+EFFEKTE = {"fenster": (Fensterregen, "hinter einer verregneten Fensterscheibe"),
+           "schnee": (Schneefall, "mit Schneefall"),
+           "regen": (RegenEffekt, "mit fallendem Regen")}
+
+
 class Hintergrund:
     """Grundgerüst: liefert Bild Nummer i eines nahtlosen Loops mit L Bildern."""
 
     beschreibung = "Hintergrund"
     blitz_eingebaut = False
+    effekt = None
 
     def __init__(self, W, H, sekunden, rng):
         self.W, self.H = W, H
@@ -869,6 +1097,8 @@ class Hintergrund:
 
     def bild(self, i):
         out = self._bild(i)
+        if self.effekt is not None:
+            out = self.effekt.anwenden(out, i)
         if self.blitze is not None and not self.blitz_eingebaut:
             f = self.blitze.helligkeit(i)
             if f > 0.003:
@@ -1136,11 +1366,6 @@ class BildSzene(Hintergrund):
         self.ax, self.ay = rng.uniform(-1, 1) * spiel * W, rng.uniform(-1, 1) * spiel * H
         self.phi = rng.uniform(0, TAU)
         self.beschreibung = f"Eigenes Bild ({Path(pfad).name}) mit sanftem Zoom"
-        self.regen = None
-        if klang in ("regen", "gewitter"):
-            self.regen = Regenstreifen(W, H, self.L, rng, rng.uniform(0.4, 0.7), rng.uniform(-0.1, 0.1),
-                                       hex_farbe("#d0dae6"), 0.7)
-            self.beschreibung += " und Regen"
         if klang == "gewitter":
             self.blitze = Blitze(self.L, rng)
 
@@ -1152,12 +1377,8 @@ class BildSzene(Hintergrund):
         dy = self.ay * math.sin(w2 + self.phi)
         cx, cy = self.tw / 2 + dx, self.th / 2 + dy
         M = np.array([[s, 0, self.W / 2 - s * cx], [0, s, self.H / 2 - s * cy]], np.float32)
-        out = cv2.warpAffine(self.src, M, (self.W, self.H), flags=cv2.INTER_LINEAR,
-                             borderMode=cv2.BORDER_REFLECT)
-        if self.regen is not None:
-            f = self.blitze.helligkeit(i) if self.blitze else 0.0
-            cv2.add(out, self.regen.zeichne(i, 1.0 + f), dst=out)
-        return out
+        return cv2.warpAffine(self.src, M, (self.W, self.H), flags=cv2.INTER_LINEAR,
+                              borderMode=cv2.BORDER_REFLECT)
 
 
 class VideoSzene(Hintergrund):
@@ -1182,7 +1403,7 @@ class VideoSzene(Hintergrund):
             ["ffmpeg", "-v", "error", "-i", str(pfad), "-t", str(LOOP_VIDEO_MAX), "-an",
              "-vf", f"fps={FPS},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},format=rgb24",
              "-f", "rawvideo", "-"], stdout=subprocess.PIPE)
-        enc = subprocess.Popen(_x264_befehl(self.quelle, W, H, crf=12, preset="veryfast"),
+        enc = subprocess.Popen(_x264_befehl(self.quelle, W, H, crf=12, preset="veryfast", obergrenze=False),
                                stdin=subprocess.PIPE)
         kopf, schlange, n = [], deque(), 0
         while True:
@@ -1308,9 +1529,11 @@ def titel_ebene(text, W, H, faktor=1.0):
     for n, z in enumerate(zeilen):
         x = (W - probe.textlength(z, font=font)) / 2
         y = y0 + n * abstand
-        d2.text((x, y + groesse * 0.04), z, font=font, fill=(0, 0, 0, 170))
+        # weicher dunkler Schein um die Schrift – damit sie auch auf hellem Schnee lesbar bleibt
+        d2.text((x, y + groesse * 0.04), z, font=font, fill=(0, 0, 0, 150),
+                stroke_width=max(1, int(groesse * 0.12)), stroke_fill=(0, 0, 0, 150))
         d1.text((x, y), z, font=font, fill=(250, 246, 238, 255))
-    schatten = schatten.filter(ImageFilter.GaussianBlur(max(2, groesse * 0.12)))
+    schatten = schatten.filter(ImageFilter.GaussianBlur(max(3, groesse * 0.22)))
     bild = Image.alpha_composite(schatten, schicht)
     a = np.asarray(bild).astype(np.float32) / 255.0
     ys, xs = np.nonzero(a[..., 3] > 0.002)
@@ -1335,11 +1558,15 @@ def titel_auflegen(bild, ebene, staerke):
 # VIDEO ZUSAMMENSETZEN
 # ===========================================================================
 
-def _x264_befehl(ziel, W, H, crf=20, preset="medium"):
+def _x264_befehl(ziel, W, H, crf=20, preset="medium", obergrenze=True):
+    # Obergrenze der Datenrate: 8 Mbit/s bei 1080p (YouTube-Empfehlung), sonst anteilig.
+    # Sonst würden sehr detailreiche Fotos (z. B. verschneite Äste) riesige Dateien ergeben.
+    mbit = 8.0 * W * H / (1920 * 1080)
+    grenze = ["-maxrate", f"{mbit:.1f}M", "-bufsize", f"{2 * mbit:.1f}M"] if obergrenze else []
     return ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
             "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
             "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
-            "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+            "-c:v", "libx264", "-preset", preset, "-crf", str(crf), *grenze,
             "-g", str(2 * FPS), "-keyint_min", str(2 * FPS), "-sc_threshold", "0",
             "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
             "-movflags", "+faststart", str(ziel)]
@@ -1464,6 +1691,21 @@ def _zeit(sek):
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
+BILD_ENDUNGEN = (".jpg", ".jpeg", ".png", ".webp")
+VIDEO_ENDUNGEN = (".mp4", ".mov", ".m4v", ".mkv", ".webm")
+
+
+def _aus_ordner(pfad, endungen, seed):
+    """Ist 'pfad' ein Ordner, wird per Seed eine Datei daraus gewählt (für Abwechslung)."""
+    pfad = Path(pfad)
+    if not pfad.is_dir():
+        return str(pfad)
+    dateien = sorted(d for d in pfad.iterdir() if d.suffix.lower() in endungen)
+    if not dateien:
+        raise ValueError(f"Im Ordner {pfad} liegen keine passenden Dateien ({', '.join(endungen)}).")
+    return str(dateien[int(np.random.default_rng([seed, 7]).integers(len(dateien)))])
+
+
 def video_erzeugen(auftrag, basis=Path(".")):
     klang_text = str(auftrag.get("klang", "")).lower().replace(" ", "")
     namen = [n for n in klang_text.split("+") if n]
@@ -1480,13 +1722,16 @@ def video_erzeugen(auftrag, basis=Path(".")):
     loop = auftrag.get("loop") or None
     if bild and loop:
         raise ValueError("Bitte entweder --bild oder --loop angeben, nicht beides.")
-    bild = str((basis / bild)) if bild else None
-    loop = str((basis / loop)) if loop else None
-    if bild and not Path(bild).exists():
-        raise ValueError(f"Bild nicht gefunden: {bild}")
     vorschau = bool(auftrag.get("vorschau"))
     seed = auftrag.get("seed")
     seed = int(seed) if seed is not None else int.from_bytes(os.urandom(4), "big") % 100000
+    bild = _aus_ordner(basis / bild, BILD_ENDUNGEN, seed) if bild else None
+    loop = _aus_ordner(basis / loop, VIDEO_ENDUNGEN, seed) if loop else None
+    if bild and not Path(bild).exists():
+        raise ValueError(f"Bild nicht gefunden: {bild}")
+    effekt = str(auftrag.get("effekt") or "auto").lower()
+    if effekt not in ("auto", "keiner") and effekt not in EFFEKTE:
+        raise ValueError(f"Unbekannter Effekt '{effekt}'. Möglich: auto, {', '.join(EFFEKTE)}, keiner")
     ausgabe = Path(auftrag.get("ausgabe") or "ausgabe")
 
     W, H = FORMATE[fmt]
@@ -1522,6 +1767,13 @@ def video_erzeugen(auftrag, basis=Path(".")):
             hg = KlangschalenSzene(W, H, LOOP_SEKUNDEN[haupt], rng)
         if "gewitter" in namen and hg.blitze is None:
             hg.blitze = Blitze(hg.L, rng)
+        if effekt == "auto":   # eigene Fotos/Clips bekommen bei Regen automatisch die Fensterscheibe
+            effekt = "fenster" if (bild or loop) and haupt in ("regen", "gewitter") else "keiner"
+        if effekt in EFFEKTE:
+            klasse, text = EFFEKTE[effekt]
+            hg.effekt = klasse(W, H, hg.L, np.random.default_rng([seed, 2]),
+                               staerke=1.3 if "gewitter" in namen else 1.0)
+            hg.beschreibung += " " + text
         print(f"      Szene: {hg.beschreibung} (Loop {hg.L / FPS:.1f} s)")
         blitz_zeiten = hg.blitze.zeiten(dauer) if hg.blitze else None
 
@@ -1552,7 +1804,7 @@ def video_erzeugen(auftrag, basis=Path(".")):
     info = {
         "datei": ziel.name, "klang": "+".join(namen), "minuten": minuten, "format": fmt,
         "aufloesung": f"{W}x{H}", "titel": titel, "seed": seed, "bild": bild, "loop": loop,
-        "vorschau": vorschau, "szene": hg.beschreibung, "loop_sekunden": round(hg.L / FPS, 2),
+        "vorschau": vorschau, "effekt": effekt, "szene": hg.beschreibung, "loop_sekunden": round(hg.L / FPS, 2),
         "ton": {n: k.beschreibung() for n, k in zip(namen, klaenge)},
         "lautheit_probe_lufs": gemessen, "ziel_lufs": ZIEL_LUFS,
         "erstellt": datetime.now().isoformat(timespec="seconds"),
@@ -1594,8 +1846,11 @@ def main(argv=None):
     p.add_argument("--minuten", type=float, help="Länge in Minuten (Standard: 10)")
     p.add_argument("--format", choices=list(FORMATE), help="quer = 1920×1080 (YouTube), hoch = 1080×1920 (Instagram/Shorts)")
     p.add_argument("--titel", help="Text, der am Anfang sanft eingeblendet wird")
-    p.add_argument("--bild", help="Eigenes Foto als Hintergrund")
-    p.add_argument("--loop", help="Eigener Video-Clip als Hintergrund (wird wiederholt)")
+    p.add_argument("--bild", help="Eigenes Foto als Hintergrund – Datei oder Ordner (dann wählt der Seed ein Bild)")
+    p.add_argument("--loop", help="Eigener Video-Clip als Hintergrund (wird wiederholt) – Datei oder Ordner")
+    p.add_argument("--effekt", choices=["auto", *EFFEKTE, "keiner"],
+                   help="Effekt über dem Bild: fenster = Regentropfen auf einer Scheibe, schnee, regen = Regenstriche. "
+                        "auto (Standard): bei Regen/Gewitter mit eigenem Foto die Fensterscheibe")
     p.add_argument("--seed", type=int, help="Zufallszahl: gleicher Seed = gleiches Video, anderer Seed = andere Variante")
     p.add_argument("--vorschau", action="store_true", help="Schnelle Probe: 30 Sekunden, halbe Auflösung")
     p.add_argument("--ausgabe", help="Zielordner (Standard: ausgabe)")

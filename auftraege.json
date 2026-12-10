@@ -1,9 +1,9 @@
 {
   "auftraege": [
-    {"klang": "regen", "minuten": 60, "titel": "Regen zum Einschlafen"},
-    {"klang": "gewitter", "minuten": 120, "titel": "Gewitter in der Nacht"},
-    {"klang": "klangschalen", "minuten": 30, "titel": "Klangschalen zur Meditation"},
+    {"klang": "regen", "minuten": 60, "bild": "bilder/wald", "titel": "Regen am Fenster – Blick in den Wald"},
+    {"klang": "gewitter", "minuten": 120, "bild": "bilder/wald", "titel": "Gewitter in der Nacht"},
+    {"klang": "klangschalen", "minuten": 30, "bild": "bilder/winter", "effekt": "schnee", "titel": "Klangschalen im Winterwald"},
     {"klang": "rauschen", "minuten": 180, "titel": "Weißes Rauschen – 3 Stunden"},
-    {"klang": "regen+klangschalen", "minuten": 1, "format": "hoch", "titel": "Eine Minute Ruhe"}
+    {"klang": "regen+klangschalen", "minuten": 1, "format": "hoch", "bild": "bilder/wald", "titel": "Eine Minute Ruhe"}
   ]
 }
