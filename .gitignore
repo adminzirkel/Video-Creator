@@ -1,0 +1,16 @@
+# Erzeugte Videos (zu groß für Git)
+ausgabe/
+*.mp4
+*.m4a
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Zugangsdaten niemals einchecken
+.env
+*.secret
+client_secret*.json
+token*.json
